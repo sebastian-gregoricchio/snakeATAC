@@ -8,7 +8,9 @@
 ### 0. General workflow parameters
 fastq_directory:
 output_directory:
-genome_fasta:
+genome_id: ""         # with 'genomes_file': the genome entry to use (e.g. "hg38")
+genomes_file: ""      # path to a genomes file (e.g. config/snakeATAC_genomes.yaml); "" = use genome_fasta
+genome_fasta:         # used only when 'genomes_file' is ""
 umi_present: False
 fastq_suffix: ".fastq.gz"
 read_suffix: ['_R1', '_R2']

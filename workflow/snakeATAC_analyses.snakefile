@@ -28,10 +28,120 @@ def constraint_to(values: List[str]) -> str:
 def str_to_bool(value) -> bool:
     return str(value).strip().lower() in ("true", "t", "yes", "y", "1")
 
+
+### Genome annotations: from 'genomic_annotations' (this config file) or from the entry 'genome_id' of a genomes file ('genomes_file')
+# (resolved before 'workdir', so that a relative 'genomes_file' is read from the folder where snakemake is launched)
+import yaml
+
+def genome_setting_error(message):
+    sys.stdout.write("\033[1;31m\n!!! " + message + " !!!\n\n\033[0m")
+    sys.stdout.flush()
+    sys.exit(1)
+
+def genome_config_string(value):
+    # empty config values (e.g. 'genome_id:' with nothing after it) are read as None
+    return "" if value is None else str(value).strip()
+
+def genome_expand_path(path, base_dir = None):
+    # '~' and $VARIABLES are expanded; relative paths of a genomes file are read from its folder (base_dir)
+    path = os.path.expandvars(os.path.expanduser(genome_config_string(path)))
+    if (path != "") and (base_dir is not None) and (not os.path.isabs(path)):
+        path = os.path.normpath(os.path.join(base_dir, path))
+    return path
+
+def genome_chromosome_list(value):
+    # space-separated string or yaml list -> space-separated string ("" = no chromosome)
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return " ".join([str(i).strip() for i in value if str(i).strip() != ""])
+    return " ".join(str(value).split())
+
+def genome_effective_size(value, source):
+    try:
+        size = float(genome_config_string(value))
+    except ValueError:
+        size = -1.0
+    if not ((size > 0) and size.is_integer()):
+        genome_setting_error("The effective genome size must be a positive whole number (found '" + genome_config_string(value) + "' in " + source + ")")
+    return int(size)
+
+genomic_annotations = config.get("genomic_annotations") or {}
+genome_id = genome_config_string(config.get("genome_id"))
+if (genome_id == ""):
+    genome_id = genome_config_string(genomic_annotations.get("genome_id"))   # config files older than v0.1.4
+genomes_file = genome_config_string(config.get("genomes_file"))
+call_variants = str_to_bool(config["somatic_variants"]["call_SNPs"]) or str_to_bool(config["somatic_variants"]["call_indels"])
+
+if (genomes_file != ""):
+    genomes_file = os.path.abspath(genome_expand_path(genomes_file))
+    genome_source = genomes_file
+    if not (os.path.isfile(genomes_file)):
+        genome_setting_error("*genomes_file* does not exist: " + genomes_file)
+    try:
+        with open(genomes_file) as genomes_yaml:
+            genomes_table = yaml.safe_load(genomes_yaml)
+    except yaml.YAMLError as yaml_error:
+        genome_setting_error("*genomes_file* is not a valid yaml file (" + genomes_file + "):\n" + str(yaml_error))
+    if not (isinstance(genomes_table, dict) and (len(genomes_table) > 0)):
+        genome_setting_error("*genomes_file* contains no genome: " + genomes_file)
+    genomes_table = {str(k): v for k, v in genomes_table.items()}
+    if (genome_id == ""):
+        genome_setting_error("*genome_id* is empty: set it to one of the genomes in " + genomes_file + " (" + ", ".join(genomes_table) + ")")
+    if not (genome_id in genomes_table):
+        genome_setting_error("*genome_id* '" + genome_id + "' is not in " + genomes_file + "\nAvailable genomes: " + ", ".join(genomes_table))
+    genome_entry = genomes_table[genome_id]
+    required_genome_keys = ["fasta_path", "blacklist", "effective_genome_size", "ignore_for_normalization"] + (["dbSNP"] if call_variants else [])
+    if not (isinstance(genome_entry, dict)):
+        genome_setting_error("The genome '" + genome_id + "' in " + genomes_file + " must have the keys: " + ", ".join(required_genome_keys))
+    missing_genome_keys = [k for k in required_genome_keys if not (k in genome_entry)]
+    if (len(missing_genome_keys) > 0):
+        genome_setting_error("The genome '" + genome_id + "' in " + genomes_file + " misses: " + ", ".join(missing_genome_keys))
+    genomes_dir = os.path.dirname(genomes_file)
+    genome_fasta = genome_expand_path(genome_entry["fasta_path"], genomes_dir)
+    BLACKLIST = genome_expand_path(genome_entry["blacklist"], genomes_dir)
+    genomeSize = genome_effective_size(genome_entry["effective_genome_size"], genomes_file + ", genome '" + genome_id + "'")
+    ignore_for_normalization = genome_chromosome_list(genome_entry["ignore_for_normalization"])
+    dbsnp_file = genome_expand_path(genome_entry.get("dbSNP"), genomes_dir)
+else:
+    genome_source = "the 'genomic_annotations' of the config file"
+    genome_fasta = genome_expand_path(genomic_annotations.get("genome_fasta"))
+    BLACKLIST = genome_expand_path(genomic_annotations.get("blacklist"))
+    genomeSize = genome_effective_size(genomic_annotations.get("effective_genomeSize"), "genomic_annotations > effective_genomeSize")
+    ignore_for_normalization = genome_chromosome_list(genomic_annotations.get("ignore_for_normalization"))
+    dbsnp_file = genome_expand_path(config["somatic_variants"].get("dbsnp_file"))
+
+# optional blacklist arguments: empty when there is no blacklist
+blacklist_option = ("--blackListFileName " + BLACKLIST) if (BLACKLIST != "") else ""
+tobias_blacklist_option = ("--blacklist " + BLACKLIST) if (BLACKLIST != "") else ""
+
+
 # working diirectory
 home_dir = os.path.join(config["workflow_configuration"]["output_directory"],"")
 shell('mkdir -p {home_dir}')
 workdir: home_dir
+
+
+### Checks of the genome annotations (after 'workdir': relative paths are checked as the rules will read them)
+genome_described = "genome '" + genome_id + "' from " + genome_source
+
+# the FASTA (and its index) is used by the BAM shifting and by TOBIAS
+if not (os.path.isfile(genome_fasta)):
+    genome_setting_error("The genome FASTA does not exist: '" + genome_fasta + "' (" + genome_described + ")")
+if (BLACKLIST != "") and not (os.path.isfile(BLACKLIST)):
+    genome_setting_error("The blacklist does not exist: '" + BLACKLIST + "' (" + genome_described + ")")
+if call_variants:
+    if (dbsnp_file == ""):
+        genome_setting_error("*call_SNPs*/*call_indels* is True but no dbSNP file is given (" + genome_described + ")")
+    elif not (os.path.isfile(dbsnp_file)):
+        genome_setting_error("The dbSNP file does not exist: '" + dbsnp_file + "' (" + genome_described + ")")
+if str_to_bool(config["copy_number_variation"]["call_CNV"]) and not (re.sub("_.*$", "", genome_id).lower() in ["hg18", "hg19", "hg38", "mm9", "mm10"]):
+    genome_setting_error("CopywriteR (*call_CNV*) supports only the genomes hg18, hg19, hg38, mm9 and mm10: *genome_id* must be one of them, or start with one of them followed by '_' (e.g. 'hg38_noalt'); found '" + genome_id + "'")
+
+sys.stdout.write("\033[1;36mGenome: " + genome_id + " (from " + genome_source + ")\n\033[0m")
+if (BLACKLIST == ""):
+    sys.stdout.write("\033[1;33mNo blacklist given for the genome '" + genome_id + "': no regions are excluded from the fragments, the bigWigs, the deepTools QC, the peaks and the footprints\n\033[0m")
+sys.stdout.flush()
 
 
 # get the unique samples names and other variables
@@ -58,9 +168,6 @@ DIFFTFDIR = "05b_Differential_TF_binding_TOBIAS/"
 
 
 MAPQ = str(config["bam_features"]["MAPQ_threshold"])
-genome_fasta = str(config["genomic_annotations"]["genome_fasta"])
-genome_id = config["genomic_annotations"]["genome_id"]
-BLACKLIST = str(config["genomic_annotations"]["blacklist"])
 
 rm_duplicates = str(config["bam_features"]["remove_duplicates"]).lower()
 if (eval(str(rm_duplicates.capitalize())) == True):
@@ -168,7 +275,7 @@ else:
 
 # Chromosomes excluded when computing normalization factors (RPM and peak-based)
 # .split() (not .split(" ")) avoids empty patterns from double spaces; '^$' never matches a chromosome name
-IGNORE_CHR = '|'.join([re.sub('\\..*$', '', i) for i in str(config["genomic_annotations"]["ignore_for_normalization"]).split()]) or '^$'
+IGNORE_CHR = '|'.join([re.sub('\\..*$', '', i) for i in ignore_for_normalization.split()]) or '^$'
 
 
 # Peak-based normalization (median-of-ratios size factors computed on the consensus peaks)
@@ -488,7 +595,11 @@ rule bam_shifting_and_RPM_normalization:
         sort -k1,1 -k2,2n {output.dedup_BED_sortedByName_shifted} | grep '+' > {output.dedup_BED_sortedByPos_shifted}
 
         printf '\033[1;36m{params.sample}: Filter blacklist and fragmentSize...\\n\033[0m'
-        $CONDA_PREFIX/bin/bedtools intersect -a {output.dedup_BED_sortedByPos_shifted} -b {params.blacklist} -v | awk '(($3-$2 >= {params.minFragmentLength}) && ($3-$2 <= {params.maxFragmentLength}))' > {output.dedup_BED_sortedByPos_shifted_noBlack}
+        if [ -n "{params.blacklist}" ]; then
+            $CONDA_PREFIX/bin/bedtools intersect -a {output.dedup_BED_sortedByPos_shifted} -b {params.blacklist} -v
+        else
+            cat {output.dedup_BED_sortedByPos_shifted}
+        fi | awk '(($3-$2 >= {params.minFragmentLength}) && ($3-$2 <= {params.maxFragmentLength}))' > {output.dedup_BED_sortedByPos_shifted_noBlack}
 
         printf '\033[1;36m{params.sample}: Compute and RPM-Normalize coverage...\\n\033[0m'
         cut -f 1,2,3 {output.dedup_BED_sortedByPos_shifted_noBlack} | grep -v -E '{params.ignore_chr}' > {output.dedup_BED_sortedByPos_shifted_noBlack_noIgnoreChr}
@@ -515,7 +626,7 @@ rule compute_bigwigAverage:
         norm_bw_average = ''.join(["03_Normalization/RPM_normalized_merged/{GROUPS}_mapq", MAPQ, "_woMT_", DUP, "_shifted_RPM.normalized_merged.bs", str(config["differential_TF_binding"]["merged_bigwig_binSize"]), ".bw"])
     params:
         binSize = str(config["differential_TF_binding"]["merged_bigwig_binSize"]),
-        blacklist = BLACKLIST
+        blacklist_option = blacklist_option
     threads:
         workflow.cores
     log:
@@ -532,7 +643,7 @@ rule compute_bigwigAverage:
         --binSize {params.binSize} \
         --outFileName {output.norm_bw_average} \
         --outFileFormat bigwig \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         -p {threads} &> {log.out}
         """
 # ----------------------------------------------------------------------------------------
@@ -628,7 +739,7 @@ rule compute_bigwigAverage_peakBased:
         norm_bw_average = ''.join(["03_Normalization/peakBased_normalized_merged/{GROUPS}_mapq", MAPQ, "_woMT_", DUP, "_shifted_peakBased.normalized_merged.bs", str(config["differential_TF_binding"]["merged_bigwig_binSize"]), ".bw"])
     params:
         binSize = str(config["differential_TF_binding"]["merged_bigwig_binSize"]),
-        blacklist = BLACKLIST
+        blacklist_option = blacklist_option
     threads:
         workflow.cores
     log:
@@ -645,7 +756,7 @@ rule compute_bigwigAverage_peakBased:
         --binSize {params.binSize} \
         --outFileName {output.norm_bw_average} \
         --outFileFormat bigwig \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         -p {threads} &> {log.out}
         """
 # ----------------------------------------------------------------------------------------
@@ -752,7 +863,7 @@ rule fragment_size_distribution:
         sample = "{SAMPLES}",
         plotFormat = "pdf",
         binSize = str(config["quality_controls"]["fragmentSize_window_length"]),
-        blacklist = BLACKLIST,
+        blacklist_option = blacklist_option,
         maxFragmentLength = config["bam_features"]["maxFragmentLength"]
     log:
         out = os.path.join(SUMMARYDIR, "fragmentSizeDistribution_plots/log/{SAMPLES}_fragmentSize_log.out"),
@@ -777,7 +888,7 @@ rule fragment_size_distribution:
         --samplesLabel {params.sample} \
         --binSize {params.binSize} \
         --maxFragmentLength {params.maxFragmentLength} \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         --outRawFragmentLengths {output.fragmentSize_RawFragmentLengths} \
         --table {output.fragmentSize_metrics} \
         --histogram {output.plot} > {log.out} 2> {log.err}
@@ -838,7 +949,7 @@ rule peakCalling_MACS3:
         narrowPeaks_chr = os.path.join(PEAKSDIR, ''.join(["{SAMPLES}_mapq", MAPQ, "_woMT_",DUP,"_qValue", str(config["peak_calling"]["qValue_cutoff"]), "_peaks_chr.narrowPeak"])),
         summits = os.path.join(PEAKSDIR, ''.join(["{SAMPLES}_mapq", MAPQ, "_woMT_",DUP,"_qValue", str(config["peak_calling"]["qValue_cutoff"]), "_summits.bed"]))
     params:
-        genomeSize = str(config["genomic_annotations"]["effective_genomeSize"]),
+        genomeSize = str(genomeSize),
         blacklist = BLACKLIST,
         peak_caller = PEAKCALLER.lower(),
         peaks_dir = PEAKSDIR,
@@ -867,7 +978,11 @@ rule peakCalling_MACS3:
         {params.summits} 2> {log.out}
 
         # add chr to peak files
-        $CONDA_PREFIX/bin/bedtools subtract -nonamecheck -a {output.narrowPeaks} -b {params.blacklist} | awk '{{if (length($1) <3 && $1 !="MT"){{print "chr"$0}} else {{print $0}} }}' > {output.narrowPeaks_chr}
+        if [ -n "{params.blacklist}" ]; then
+            $CONDA_PREFIX/bin/bedtools subtract -nonamecheck -a {output.narrowPeaks} -b {params.blacklist}
+        else
+            cat {output.narrowPeaks}
+        fi | awk '{{if (length($1) <3 && $1 !="MT"){{print "chr"$0}} else {{print $0}} }}' > {output.narrowPeaks_chr}
         """
 # ----------------------------------------------------------------------------------------
 
@@ -966,7 +1081,7 @@ rule multiBigwigSummary:
         make_directory = os.path.dirname(''.join([SUMMARYDIR, "/Sample_comparisons/"])),
         labels = ' '.join(SAMPLENAMES),
         window = config["quality_controls"]["multiBigwigSummary_binning_window_size"],
-        blacklist = BLACKLIST
+        blacklist_option = blacklist_option
     threads:
         max((workflow.cores-1), 1)
     benchmark:
@@ -977,7 +1092,7 @@ rule multiBigwigSummary:
 
         mkdir -p {params.make_directory}
 
-        $CONDA_PREFIX/bin/multiBigwigSummary bins -p {threads} -b {input.norm_bw} --labels {params.labels} --binSize {params.window} --blackListFileName {params.blacklist} -o {output.matrix}
+        $CONDA_PREFIX/bin/multiBigwigSummary bins -p {threads} -b {input.norm_bw} --labels {params.labels} --binSize {params.window} {params.blacklist_option} -o {output.matrix}
         """
 # ----------------------------------------------------------------------------------------
 
@@ -1084,7 +1199,7 @@ rule Lorenz_curve:
         #all_bams = ' '.join(expand(os.path.join(''.join(["01_BAM_filtered/{sample}_mapq", MAPQ ,"_sorted_woMT_", DUP, ".bam"])), sample=SAMPLENAMES)),
         #labels = ' '.join(SAMPLENAMES),
         labels = str("{SAMPLE}"),
-        blacklist = BLACKLIST,
+        blacklist_option = blacklist_option,
         binSize = config["quality_controls"]["plotFingerprint"]["binSize"],
         sampledRegions = config["quality_controls"]["plotFingerprint"]["sampledRegions"],
         extra_params = config["quality_controls"]["plotFingerprint"]["extra_parameters"]
@@ -1103,7 +1218,7 @@ rule Lorenz_curve:
         --bamfiles {input.dedup_bam_sorted} \
         --plotFile {output.lorenz_plot} \
         --labels {params.labels} \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         --binSize {params.binSize} \
         --numberOfSamples {params.sampledRegions} \
         --outQualityMetrics {output.lorenz_metrics} \
@@ -1480,7 +1595,7 @@ rule all_peaks_file_and_score_matrix:
         peak_caller = PEAKCALLER,
         peaks_dir = PEAKSDIR,
         labels = ' '.join(SAMPLENAMES),
-        blacklist = BLACKLIST
+        blacklist_option = blacklist_option
     threads:
         max((workflow.cores-1), 1)
     benchmark:
@@ -1506,7 +1621,7 @@ rule all_peaks_file_and_score_matrix:
         -b {input.norm_bw} \
         -o {output.score_matrix_peaks} \
         --BED {output.concatenation_bed_collapsed_sorted} \
-        --blackListFileName {params.blacklist} \
+        {params.blacklist_option} \
         --outRawCounts {output.score_matrix_peaks_table} \
         --labels {params.labels}
         """
@@ -1731,7 +1846,7 @@ rule TOBIAS_ATACorrect:
         sample = "{SAMPLES}",
         foot_folder = FOOTDIR,
         genome = genome_fasta,
-        blacklist = BLACKLIST
+        tobias_blacklist_option = tobias_blacklist_option
     log:
         out = os.path.join(FOOTDIR, "log_tobias/{SAMPLES}_tobias_ATACorrect.log")
     threads:
@@ -1747,7 +1862,7 @@ rule TOBIAS_ATACorrect:
         --bam {input.dedup_bam_sorted} \
         --genome {params.genome} \
         --peaks {input.peaks} \
-        --blacklist {params.blacklist} \
+        {params.tobias_blacklist_option} \
         --outdir {params.foot_folder} \
         --cores {threads} &> {log.out}
         """
@@ -1826,7 +1941,7 @@ rule diffTFbinding_ATACorrect:
         group = "{GROUPS}",
         foot_folder = DIFFTFDIR+"B_corrected_scores_merged_BAMs",
         genome = genome_fasta,
-        blacklist = BLACKLIST
+        tobias_blacklist_option = tobias_blacklist_option
     log:
         out = os.path.join(DIFFTFDIR, "B_corrected_scores_merged_BAMs/log/{GROUPS}_tobias_ATACorrect.log")
     threads:
@@ -1842,7 +1957,7 @@ rule diffTFbinding_ATACorrect:
         --bam {input.dedup_bam_sorted} \
         --genome {params.genome} \
         --peaks {input.peaks} \
-        --blacklist {params.blacklist} \
+        {params.tobias_blacklist_option} \
         --outdir {params.foot_folder} \
         --cores {threads} &> {log.out}
         """
@@ -1953,7 +2068,7 @@ if (str(config["differential_TF_binding"]["whitelist"]) == ""):
             bigWigs = ' '.join(expand(os.path.join(DIFFTFDIR, "B_corrected_scores_merged_BAMs", ''.join(["{group}_mapq", MAPQ, "_sorted_woMT_",DUP,"_merged_corrected.bw"])), group = GROUPNAMES)),
             TF_label = "{TFnames}",
             sample_labels = ' '.join(GROUPNAMES),
-            blacklist = BLACKLIST,
+            blacklist_option = blacklist_option,
             flanking_bp = config["differential_TF_binding"]["flanking_bp"]
         log:
             out = os.path.join(DIFFTFDIR, "D_density_profiles_merged_BAMs/matrices/log/{TFnames}_deeptools_matrix.out"),
@@ -1978,7 +2093,7 @@ if (str(config["differential_TF_binding"]["whitelist"]) == ""):
             --missingDataAsZero \
             --samplesLabel {params.sample_labels} \
             --smartLabels \
-            --blackListFileName {params.blacklist} \
+            {params.blacklist_option} \
             -p {threads} > {log.out} 2> {log.err}
             """
 else:
@@ -1994,7 +2109,7 @@ else:
             bigWigs = ' '.join(expand(os.path.join(DIFFTFDIR, "B_corrected_scores_merged_BAMs", ''.join(["{group}_mapq", MAPQ, "_sorted_woMT_",DUP,"_merged_corrected.bw"])), group = GROUPNAMES)),
             TF_label = "{TFnames}",
             sample_labels = ' '.join(GROUPNAMES),
-            blacklist = BLACKLIST,
+            blacklist_option = blacklist_option,
             whitelist = config["differential_TF_binding"]["whitelist"],
             flanking_bp = config["differential_TF_binding"]["flanking_bp"]
         log:
@@ -2022,7 +2137,7 @@ else:
             --missingDataAsZero \
             --samplesLabel {params.sample_labels} \
             --smartLabels \
-            --blackListFileName {params.blacklist} \
+            {params.blacklist_option} \
             -p {threads} > {log.out} 2> {log.err}
             """
 # ----------------------------------------------------------------------------------------
@@ -2269,7 +2384,7 @@ if (eval(str(config["somatic_variants"]["skip_base_quality_recalibration"]))):
             coverage_plot = os.path.join(GATKDIR, "coverage_plots/{SAMPLES}_plotCoverage.pdf")
         params:
             label = "{SAMPLES}",
-            blacklist = BLACKLIST
+            blacklist_option = blacklist_option
         threads:
             max(math.floor(workflow.cores/len(SAMPLENAMES)), 1)
         log:
@@ -2284,7 +2399,7 @@ if (eval(str(config["somatic_variants"]["skip_base_quality_recalibration"]))):
             --bamfiles {input.target_bam_bsqr} \
             --labels {params.label} \
             --BED {input.concatenation_bed_collapsed_sorted} \
-            --blackListFileName {params.blacklist} \
+            {params.blacklist_option} \
             --plotFile {output.coverage_plot} \
             --plotTitle {params.label} \
             --numberOfProcessors {threads} &> {log.out}
@@ -2362,7 +2477,7 @@ else:
             sample = "{SAMPLES}",
             gatk_directory = GATKDIR,
             genome = genome_fasta,
-            dbsnp = config["somatic_variants"]["dbsnp_file"]
+            dbsnp = dbsnp_file
         log:
             readGroup_log = os.path.join(GATKDIR, "recalibrated_bams/logs/{SAMPLES}_addReadGroup.log"),
             BaseRecalibrator_log = os.path.join(GATKDIR, "recalibrated_bams/logs/{SAMPLES}_BaseRecalibrator.log"),
@@ -2415,7 +2530,7 @@ else:
             coverage_plot = os.path.join(GATKDIR, "coverage_plots/{SAMPLES}_plotCoverage.pdf")
         params:
             label = "{SAMPLES}",
-            blacklist = BLACKLIST
+            blacklist_option = blacklist_option
         threads:
             max(math.floor(workflow.cores/len(SAMPLENAMES)), 1)
         log:
@@ -2430,7 +2545,7 @@ else:
             --bamfiles {input.target_bam_bsqr} \
             --labels {params.label} \
             --BED {input.concatenation_bed_collapsed_sorted} \
-            --blackListFileName {params.blacklist} \
+            {params.blacklist_option} \
             --plotFile {output.coverage_plot} \
             --plotTitle {params.label} \
             --numberOfProcessors {threads} &> {log.out}
@@ -2573,7 +2688,7 @@ rule SnpSift_annotate_SNPs:
         filtered_snp_vcf_gz_annotated_idx = os.path.join(GATKDIR, ''.join(["VCF/SNP/{SAMPLES}_", DUP, "_gatk-snp_filtered.DP", str(config["somatic_variants"]["DP_snp_threshold"]), ".QUAL", str(config["somatic_variants"]["QUAL_snp_threshold"]), "_annotated.vcf.gz.tbi"]))
     params:
         sample = "{SAMPLES}",
-        dbsnp = config["somatic_variants"]["dbsnp_file"]
+        dbsnp = dbsnp_file
     threads:
         max(math.floor(workflow.cores/len(SAMPLENAMES)), 1)
     log:
@@ -2754,7 +2869,7 @@ rule SnpSift_annotate_InDels:
         filtered_indel_vcf_gz_annotated_idx = os.path.join(GATKDIR, ''.join(["VCF/InDel/{SAMPLES}_", DUP, "_gatk-indel_filtered.DP", str(config["somatic_variants"]["DP_indel_threshold"]), ".QUAL", str(config["somatic_variants"]["QUAL_indel_threshold"]), "_annotated.vcf.gz.tbi"]))
     params:
         sample = "{SAMPLES}",
-        dbsnp = config["somatic_variants"]["dbsnp_file"]
+        dbsnp = dbsnp_file
     threads:
         max(math.floor(workflow.cores/len(SAMPLENAMES)), 1)
     log:
